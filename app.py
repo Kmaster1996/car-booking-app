@@ -344,10 +344,17 @@ def render_booking_calendar(df_book, car_options=None):
         if car_options:
             short_label = {
                 "🚙 รถส่วนตัว (เบิกค่าน้ำมัน)": "🚙 รถส่วนตัว",
-                "📦 ไม่ใช้รถ (ยืมเฉพาะของ)": "📦 โหมดพี่ทราย",
+                "📦 ไม่ใช้รถ (ยืมเฉพาะของ)": "📦 ไม่ใช้รถ (ไม่ยืมรถ)",
             }
             if 'cal_car_checks' not in st.session_state:
-                st.session_state['cal_car_checks'] = {c: True for c in car_options}
+                default_unchecked = [
+                                       "🚙 รถส่วนตัว (เบิกค่าน้ำมัน)",
+                                       "📦 ไม่ใช้รถ (ยืมเฉพาะของ)"
+                                ]
+                st.session_state['cal_car_checks'] = {
+                    c: c not in default_unchecked
+                    for c in car_options
+                }
             else:
                 for c in car_options:
                     st.session_state['cal_car_checks'].setdefault(c, True)
