@@ -295,8 +295,92 @@ def car_short_name(car_name):
     """ชื่อย่อรถ สำหรับแสดงบนแท่งที่พื้นที่จำกัด"""
     return _CAR_SHORT_NAME.get(str(car_name), str(car_name))
 
+def _booking_edit_form(row, df_book, df_stock, sh, car_specs):
+    """ฟอร์มแก้ไขการจองภายใน popup (ใช้ตรรกะตรวจรถชน/สต็อกเดียวกับแท็บ ✏️ แก้ไข/ยกเลิก)"""
+    row_idx = row.name
+    kp = f"dlg_ed_{row_idx}"
+    st.caption(f"ผู้จอง: {row['User']}")
+
+    c1, c2 = st.columns(2)
+    new_s_date = c1.date_input("วันยืม", value=row['Start_Time'].date(), key=f"{kp}_sd")
+    new_s_time = c1.time_input("เวลายืม", value=row['Start_Time'].time(), key=f"{kp}_st")
+    new_e_date = c2.date_input("วันคืน", value=row['End_Time'].date(), key=f"{kp}_ed")
+    new_e_time = c2.time_input("เวลาคืน", value=row['End_Time'].time(), key=f"{kp}_et")
+    new_start_dt = datetime.combine(new_s_date, new_s_time)
+    new_end_dt = datetime.combine(new_e_date, new_e_time)
+
+    car_list = list(car_specs.keys())
+    ed_task = st.text_input("ภารกิจ", value=str(row['Task']), key=f"{kp}_task")
+    ed_loc = st.text_input("สถานที่", value=str(row['Location']) if pd.notna(row['Location']) else "", key=f"{kp}_loc")
+    ed_car = st.selectbox("รถ", car_list, index=car_list.index(row['Car']) if row['Car'] in car_specs else 0, key=f"{kp}_car")
+    try:
+        _ppl = max(1, min(10, int(row['People'])))
+    except Exception:
+        _ppl = 1
+    ed_ppl = st.number_input("คน", 1, 10, _ppl, key=f"{kp}_ppl")
+
+    edited_equip_result = {}
+    if df_stock is not None and not df_stock.empty:
+        st.write("**อุปกรณ์** (คำนวณ Stock ตามช่วงเวลาใหม่)")
+        current_equip_dict = parse_equip_str(row['Equipment'])
+        other_overlaps = df_book[(df_book.index != row_idx) & (df_book['Start_Time'] < new_end_dt) & (df_book['End_Time'] > new_start_dt)]
+        for _, stock_row in df_stock.iterrows():
+            item_name = stock_row['ItemName']
+            total_qty = int(stock_row['TotalQty'])
+            used_by_others = sum(parse_equip_str(r['Equipment']).get(item_name, 0) for _, r in other_overlaps.iterrows())
+            max_avail = max(0, total_qty - used_by_others)
+            k = f"{kp}_eq_{item_name}"
+            if k in st.session_state and st.session_state[k] > max_avail:
+                st.session_state[k] = max_avail  # กัน error เมื่อเปลี่ยนวันแล้วของว่างลดลง
+            default_val = min(current_equip_dict.get(item_name, 0), max_avail)
+            new_qty = st.number_input(f"{item_name} (ว่าง {max_avail})", 0, max_avail, default_val, key=k)
+            if new_qty > 0:
+                edited_equip_result[item_name] = new_qty
+
+    if st.button("💾 บันทึกแก้ไข", type="primary", use_container_width=True, key=f"{kp}_save"):
+        if new_start_dt >= new_end_dt:
+            st.error("เวลาคืนต้องหลังเวลาเริ่ม")
+            return
+        if car_specs.get(ed_car, {}).get('type') == 'company':
+            car_conflict = df_book[(df_book.index != row_idx) & (df_book['Car'] == ed_car) & (df_book['Start_Time'] < new_end_dt) & (df_book['End_Time'] > new_start_dt)]
+            if not car_conflict.empty:
+                st.error(f"❌ รถ {ed_car} ไม่ว่างช่วงใหม่นี้")
+                return
+
+        new_equip_str = ", ".join(f"{k} x{v}" for k, v in edited_equip_result.items()) if edited_equip_result else "-"
+        df_book.at[row_idx, 'Task'] = ed_task
+        df_book.at[row_idx, 'Location'] = ed_loc
+        df_book.at[row_idx, 'Car'] = ed_car
+        df_book.at[row_idx, 'People'] = ed_ppl
+        df_book.at[row_idx, 'Start_Time'] = new_start_dt
+        df_book.at[row_idx, 'End_Time'] = new_end_dt
+        df_book.at[row_idx, 'Equipment'] = new_equip_str
+        save_booking(sh, df_book)
+
+        send_telegram_notify(
+            f"✏️ <b>แก้ไขรายการ (NavGo)</b>\n"
+            f"👤 <b>{row['User']}</b>\n"
+            f"📝 {ed_task}\n"
+            f"📍 {ed_loc}\n"
+            f"📦 {new_equip_str}\n"
+            f"----------------------------\n"
+            f"🟢 <b>วันยืมใหม่:</b> {new_start_dt.strftime('%d/%m/%Y %H:%M')}\n"
+            f"🔴 <b>วันคืนใหม่:</b> {new_end_dt.strftime('%d/%m/%Y %H:%M')}"
+        )
+        st.session_state.pop('cal_selected_idx', None)
+        load_data.clear()
+        st.toast("แก้ไขเรียบร้อย!", icon="✅")
+        st.rerun()
+
 @st.dialog("รายละเอียดการจอง")
-def show_booking_detail(row):
+def show_booking_detail(row, df_book=None, df_stock=None, sh=None, car_specs=None):
+    can_edit = df_book is not None and sh is not None and bool(car_specs)
+    edit_mode = st.toggle("✏️ แก้ไขรายการนี้", key=f"cal_edit_toggle_{row.name}") if can_edit else False
+
+    if edit_mode:
+        _booking_edit_form(row, df_book, df_stock, sh, car_specs)
+        return
+
     st.write(f"**ผู้จอง:** {row['User']}")
     st.write(f"**ภารกิจ:** {row['Task']}")
     st.write(f"**สถานที่:** {row['Location'] or '-'}")
@@ -361,7 +445,7 @@ def _render_booking_list(df_valid, year, month, equipment_only):
                 st.rerun()
 
 
-def render_booking_calendar(df_book, car_options=None):
+def render_booking_calendar(df_book, car_options=None, df_stock=None, sh=None, car_specs=None):
     """ปฏิทินรายเดือนแบบ Google Calendar สำหรับดูรายการจองทั้งหมด
     หมายเหตุ: การใส่สีให้ปุ่มแต่ละแท่งใช้ CSS class 'st-key-<key>' ที่ Streamlit
     สร้างให้อัตโนมัติเมื่อกำหนด key (ต้องใช้ Streamlit >= 1.31 ขึ้นไป)"""
@@ -559,7 +643,7 @@ def render_booking_calendar(df_book, car_options=None):
     if 'cal_selected_idx' in st.session_state:
         sel_idx = st.session_state['cal_selected_idx']
         if sel_idx in df_book.index:
-            show_booking_detail(df_book.loc[sel_idx])
+            show_booking_detail(df_book.loc[sel_idx], df_book, df_stock, sh, car_specs)
         else:
             st.session_state.pop('cal_selected_idx', None)
 
@@ -785,7 +869,7 @@ def page_car_booking(df_book, df_stock, df_users, df_vehicles, df_mitems, sh):
         if df_book.empty:
             st.info("ไม่มีรายการจอง")
         else:
-            render_booking_calendar(df_book, car_options=list(CAR_SPECS.keys()))
+            render_booking_calendar(df_book, car_options=list(CAR_SPECS.keys()), df_stock=df_stock, sh=sh, car_specs=CAR_SPECS)
 
     with tab3:
         st.header("✏️ แก้ไข หรือ ยกเลิก")
