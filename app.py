@@ -1,6 +1,6 @@
 import streamlit as st
 import pandas as pd
-from datetime import datetime, timedelta, date
+from datetime import datetime, timedelta, date, time as dtime
 import calendar
 import gspread
 from oauth2client.service_account import ServiceAccountCredentials
@@ -392,8 +392,119 @@ def show_booking_detail(row, df_book=None, df_stock=None, sh=None, car_specs=Non
         st.session_state.pop('cal_selected_idx', None)
         st.rerun()
 
+@st.dialog("➕ เพิ่มการจอง")
+def show_new_booking_dialog(day, df_book, df_stock, df_users, df_vehicles, df_mitems, sh, car_specs):
+    """popup เพิ่มการจองจากการคลิกวันที่ในปฏิทิน (ตรรกะเดียวกับแท็บ 📦 จองใหม่)"""
+    kp = f"nb_{day.isoformat()}"
+    st.caption(f"วันที่เลือก: {day.strftime('%d/%m/%Y')}")
+
+    user_list = df_users['Name'].tolist() if df_users is not None and not df_users.empty else ["Admin"]
+    user = st.selectbox("ชื่อผู้จอง", user_list, key=f"{kp}_user")
+    task = st.text_input("ภารกิจ", key=f"{kp}_task")
+    loc = st.text_input("สถานที่", key=f"{kp}_loc")
+    ppl = st.number_input("จำนวนคน", 1, 10, 2, key=f"{kp}_ppl")
+
+    d1, t1 = st.columns(2)
+    s_date = d1.date_input("วันยืม", value=day, key=f"{kp}_sd")
+    s_time = t1.time_input("เวลายืม", value=dtime(9, 0), key=f"{kp}_st")
+    d2, t2 = st.columns(2)
+    e_date = d2.date_input("วันคืน", value=day, key=f"{kp}_ed")
+    e_time = t2.time_input("เวลาคืน", value=dtime(17, 0), key=f"{kp}_et")
+    start_dt = datetime.combine(s_date, s_time)
+    end_dt = datetime.combine(e_date, e_time)
+
+    overlap_now = df_book[(df_book['Start_Time'] < end_dt) & (df_book['End_Time'] > start_dt)]
+    busy_cars_set = set(overlap_now['Car'].astype(str).str.strip().unique())
+
+    st.divider()
+    st.write("**เลือกอุปกรณ์**")
+    selected_equip = {}
+    if df_stock is not None and not df_stock.empty:
+        for _, srow in df_stock.iterrows():
+            item_name = srow['ItemName']
+            total = int(srow['TotalQty'])
+            used = sum(parse_equip_str(r['Equipment']).get(item_name, 0) for _, r in overlap_now.iterrows())
+            avail = max(0, total - used)
+            cc1, cc2 = st.columns([3, 1])
+            if avail == 0:
+                cc1.markdown(f"🔴 **{item_name}** (หมด)")
+            else:
+                cc1.markdown(f"{'🟢' if avail == total else '🟠'} {item_name} ({avail})")
+            qty = cc2.number_input("จำนวน", key=f"{kp}_q_{item_name}", min_value=0, max_value=avail,
+                                   value=0, label_visibility="collapsed", disabled=(avail == 0))
+            if qty > 0:
+                selected_equip[item_name] = qty
+
+    total_load = 0
+    if df_stock is not None and not df_stock.empty:
+        total_load = sum(df_stock[df_stock['ItemName'] == k]['VolumeScore'].values[0] * v
+                         for k, v in selected_equip.items() if k in df_stock['ItemName'].values)
+    equip_final_str = ", ".join(f"{k} x{v}" for k, v in selected_equip.items()) if selected_equip else "-"
+
+    st.divider()
+    overdue_cars = get_overdue_cars(df_vehicles, df_mitems, threshold_km=2000) if df_vehicles is not None and df_mitems is not None else {}
+    valid_cars = []
+    for c_name, specs in car_specs.items():
+        if specs['max_seats'] >= ppl:
+            limit = specs['cargo_score'] if "D-max" in c_name or specs['type'] != 'company' else (specs['cargo_score'] - (ppl * 20))
+            if total_load <= limit:
+                if specs['type'] == 'company':
+                    if c_name in overdue_cars: continue
+                    if c_name not in busy_cars_set: valid_cars.append(c_name)
+                else:
+                    valid_cars.append(c_name)
+    relevant_overdue = {c: km for c, km in overdue_cars.items() if c in car_specs}
+    if relevant_overdue:
+        st.warning("  \n".join(f"🚫 **{c}** เกินกำหนดเช็คระยะแล้ว **{int(km):,} กม.** — งดให้จองจนกว่าจะนำเข้าเช็คระยะ"
+                               for c, km in relevant_overdue.items()))
+    sel_car = st.selectbox("เลือกรถ", valid_cars if valid_cars else ["ไม่มีตัวเลือก"], key=f"{kp}_car")
+
+    if st.button("🚀 ยืนยันจอง", type="primary", use_container_width=True, key=f"{kp}_save",
+                 disabled=(not valid_cars or sel_car == "ไม่มีตัวเลือก")):
+        specs = car_specs.get(sel_car, {})
+        if specs.get('type') == 'company':
+            clash = df_book[(df_book['Start_Time'] < end_dt) & (df_book['End_Time'] > start_dt) & (df_book['Car'] == sel_car)]
+            if not clash.empty:
+                st.error("❌ ช้าไปนิด! มีคนตัดหน้าจองแล้ว")
+                return
+        if sel_car in overdue_cars:
+            st.error(f"❌ {sel_car} เกินกำหนดเช็คระยะแล้ว {int(overdue_cars[sel_car]):,} กม. ไม่สามารถจองได้")
+        elif start_dt >= end_dt:
+            st.error("❌ เวลาคืนต้องหลังเวลายืม")
+        elif not task:
+            st.error("❌ กรุณาระบุภารกิจ")
+        else:
+            new_row = {"User": user, "Task": task, "Car": sel_car, "People": ppl, "Equipment": equip_final_str,
+                       "Location": loc, "Start_Time": start_dt, "End_Time": end_dt}
+            df_new = pd.concat([df_book, pd.DataFrame([new_row])], ignore_index=True)
+            df_new['Start_Time'] = pd.to_datetime(df_new['Start_Time'])
+            df_new['End_Time'] = pd.to_datetime(df_new['End_Time'])
+            save_booking(sh, df_new)
+            send_telegram_notify(
+                f"📣 <b>จองใหม่ (NavGo)</b>\n"
+                f"----------------------------\n"
+                f"👤 <b>{user}</b>\n"
+                f"📝 ภารกิจ: {task}\n"
+                f"📍 <b>สถานที่: {loc}</b>\n"
+                f"🚗 {sel_car}\n"
+                f"📦 {equip_final_str}\n"
+                f"----------------------------\n"
+                f"🟢 <b>วันยืม:</b> {start_dt.strftime('%d/%m/%Y %H:%M')}\n"
+                f"🔴 <b>วันคืน:</b> {end_dt.strftime('%d/%m/%Y %H:%M')}"
+            )
+            load_data.clear()
+            st.toast("บันทึกการจองสำเร็จ!", icon="✅")
+            st.rerun()
+
 _CAL_MOBILE_CSS = """
 <style>
+/* ตัวเลขวันที่ที่คลิกได้ (เพิ่มการจอง) */
+.st-key-booking_cal [class*="st-key-cal_day_"] button {
+  background: transparent !important; border: none !important; box-shadow: none !important;
+  min-height: 1.6rem !important; padding: 0 6px !important; justify-content: flex-start !important;
+}
+.st-key-booking_cal [class*="st-key-cal_day_"] button p { font-size: 13px !important; font-weight: 500 !important; }
+.st-key-booking_cal [class*="st-key-cal_day_"] button:hover { background: rgba(128,128,128,0.18) !important; }
 @media (max-width: 640px) {
   /* ลดขอบหน้าจอ เพื่อให้ปฏิทินกว้างขึ้น */
   [data-testid="stMainBlockContainer"], section.main .block-container {
@@ -445,7 +556,8 @@ def _render_booking_list(df_valid, year, month, equipment_only):
                 st.rerun()
 
 
-def render_booking_calendar(df_book, car_options=None, df_stock=None, sh=None, car_specs=None):
+def render_booking_calendar(df_book, car_options=None, df_stock=None, sh=None, car_specs=None,
+                            df_users=None, df_vehicles=None, df_mitems=None):
     """ปฏิทินรายเดือนแบบ Google Calendar สำหรับดูรายการจองทั้งหมด
     หมายเหตุ: การใส่สีให้ปุ่มแต่ละแท่งใช้ CSS class 'st-key-<key>' ที่ Streamlit
     สร้างให้อัตโนมัติเมื่อกำหนด key (ต้องใช้ Streamlit >= 1.31 ขึ้นไป)"""
@@ -566,13 +678,19 @@ def render_booking_calendar(df_book, car_options=None, df_stock=None, sh=None, c
                     wd = date(year, month, d)
                     is_today = wd == today
                     num_color = "#E24B4A" if i == 0 else ("#3B82F6" if i == 6 else "inherit")
+                    day_key = f"cal_day_{year}_{month}_{d}"
                     if is_today:
-                        c.markdown(
-                            f"<div style='display:inline-block;background:#6366F1;color:#fff;font-weight:700;"
-                            f"font-size:13px;width:24px;height:24px;line-height:24px;text-align:center;"
-                            f"border-radius:50%;'>{d}</div>", unsafe_allow_html=True)
+                        style_rules.append(
+                            f".st-key-{day_key} button {{background:#6366F1 !important;border-radius:50% !important;"
+                            f"width:26px !important;min-width:26px !important;height:26px !important;min-height:26px !important;"
+                            f"padding:0 !important;justify-content:center !important;}}"
+                            f".st-key-{day_key} button p {{color:#fff !important;font-weight:700 !important;}}")
                     else:
-                        c.markdown(f"<div style='font-size:13px;font-weight:500;color:{num_color};padding:2px 6px;'>{d}</div>", unsafe_allow_html=True)
+                        style_rules.append(f".st-key-{day_key} button p {{color:{num_color} !important;}}")
+                    if c.button(str(d), key=day_key, help="คลิกเพื่อเพิ่มการจองในวันนี้"):
+                        st.session_state['cal_new_day'] = wd
+                        st.session_state.pop('cal_selected_idx', None)
+                        st.rerun()
 
                 placed, lanes = [], []
                 if not df_valid.empty:
@@ -640,12 +758,13 @@ def render_booking_calendar(df_book, car_options=None, df_stock=None, sh=None, c
             if style_rules:
                 st.markdown(f"<style>{''.join(style_rules)}</style>", unsafe_allow_html=True)
 
-    if 'cal_selected_idx' in st.session_state:
-        sel_idx = st.session_state['cal_selected_idx']
-        if sel_idx in df_book.index:
-            show_booking_detail(df_book.loc[sel_idx], df_book, df_stock, sh, car_specs)
-        else:
-            st.session_state.pop('cal_selected_idx', None)
+    # ใช้ pop เพื่อให้ popup เปิดครั้งเดียวต่อการคลิก (ปิดด้วยปุ่ม X แล้วจะไม่เด้งกลับมาเอง)
+    new_day = st.session_state.pop('cal_new_day', None)
+    sel_idx = st.session_state.pop('cal_selected_idx', None)
+    if new_day is not None and car_specs and sh is not None:
+        show_new_booking_dialog(new_day, df_book, df_stock, df_users, df_vehicles, df_mitems, sh, car_specs)
+    elif sel_idx is not None and sel_idx in df_book.index:
+        show_booking_detail(df_book.loc[sel_idx], df_book, df_stock, sh, car_specs)
 
 # --- PAGE: ADMIN & INVENTORY ---
 def page_admin(df_book, df_stock, df_users, sh):
@@ -866,10 +985,9 @@ def page_car_booking(df_book, df_stock, df_users, df_vehicles, df_mitems, sh):
 
     with tab2:
         st.subheader("📅 ปฏิทินการจองทั้งหมด")
-        if df_book.empty:
-            st.info("ไม่มีรายการจอง")
-        else:
-            render_booking_calendar(df_book, car_options=list(CAR_SPECS.keys()), df_stock=df_stock, sh=sh, car_specs=CAR_SPECS)
+        st.caption("💡 คลิกที่ตัวเลขวันที่เพื่อเพิ่มการจองในวันนั้น | คลิกที่แท่งเพื่อดู/แก้ไขรายการ")
+        render_booking_calendar(df_book, car_options=list(CAR_SPECS.keys()), df_stock=df_stock, sh=sh, car_specs=CAR_SPECS,
+                                df_users=df_users, df_vehicles=df_vehicles, df_mitems=df_mitems)
 
     with tab3:
         st.header("✏️ แก้ไข หรือ ยกเลิก")
