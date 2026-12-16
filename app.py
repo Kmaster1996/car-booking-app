@@ -295,6 +295,46 @@ def car_short_name(car_name):
     """ชื่อย่อรถ สำหรับแสดงบนแท่งที่พื้นที่จำกัด"""
     return _CAR_SHORT_NAME.get(str(car_name), str(car_name))
 
+def _equipment_picker(df_stock, overlaps, kp, current=None):
+    """เลือกอุปกรณ์แบบกะทัดรัด: เลือกรายการจาก multiselect ก่อน แล้วค่อยกรอกจำนวนเฉพาะที่เลือก
+    คืนค่าเป็น dict {ชื่อ: จำนวน}"""
+    if df_stock is None or df_stock.empty:
+        return {}
+    current = current or {}
+    avail_map = {}
+    for _, r in df_stock.iterrows():
+        name = r['ItemName']
+        used = sum(parse_equip_str(x['Equipment']).get(name, 0) for _, x in overlaps.iterrows())
+        avail_map[name] = max(0, int(r['TotalQty']) - used)
+    options = [n for n, a in avail_map.items() if a > 0]
+    sold_out = [n for n, a in avail_map.items() if a == 0]
+
+    sel_key = f"{kp}_eqsel"
+    if sel_key not in st.session_state:
+        st.session_state[sel_key] = [n for n in options if current.get(n, 0) > 0]
+    else:  # ตัดรายการที่หมดไปแล้ว (เช่น เปลี่ยนวันแล้วของไม่ว่าง) ออกจากที่เลือก
+        st.session_state[sel_key] = [n for n in st.session_state[sel_key] if n in options]
+
+    chosen = st.multiselect(
+        "อุปกรณ์ที่ต้องการยืม", options, key=sel_key,
+        format_func=lambda n: f"{n} (ว่าง {avail_map[n]})",
+        placeholder="เลือกอุปกรณ์ (ไม่เลือก = ไม่ยืม)")
+    if sold_out:
+        st.caption("🔴 หมดในช่วงนี้: " + ", ".join(sold_out))
+
+    result = {}
+    if chosen:
+        cols = st.columns(2)
+        for i, name in enumerate(chosen):
+            qk = f"{kp}_eqq_{name}"
+            if qk in st.session_state and st.session_state[qk] > avail_map[name]:
+                st.session_state[qk] = avail_map[name]
+            default_q = max(1, min(current.get(name, 1), avail_map[name]))
+            with cols[i % 2]:
+                qty = st.number_input(f"{name} (ว่าง {avail_map[name]})", 1, avail_map[name], default_q, key=qk)
+            result[name] = qty
+    return result
+
 def _booking_edit_form(row, df_book, df_stock, sh, car_specs):
     """ฟอร์มแก้ไขการจองภายใน popup (ใช้ตรรกะตรวจรถชน/สต็อกเดียวกับแท็บ ✏️ แก้ไข/ยกเลิก)"""
     row_idx = row.name
@@ -319,23 +359,9 @@ def _booking_edit_form(row, df_book, df_stock, sh, car_specs):
         _ppl = 1
     ed_ppl = st.number_input("คน", 1, 10, _ppl, key=f"{kp}_ppl")
 
-    edited_equip_result = {}
-    if df_stock is not None and not df_stock.empty:
-        st.write("**อุปกรณ์** (คำนวณ Stock ตามช่วงเวลาใหม่)")
-        current_equip_dict = parse_equip_str(row['Equipment'])
-        other_overlaps = df_book[(df_book.index != row_idx) & (df_book['Start_Time'] < new_end_dt) & (df_book['End_Time'] > new_start_dt)]
-        for _, stock_row in df_stock.iterrows():
-            item_name = stock_row['ItemName']
-            total_qty = int(stock_row['TotalQty'])
-            used_by_others = sum(parse_equip_str(r['Equipment']).get(item_name, 0) for _, r in other_overlaps.iterrows())
-            max_avail = max(0, total_qty - used_by_others)
-            k = f"{kp}_eq_{item_name}"
-            if k in st.session_state and st.session_state[k] > max_avail:
-                st.session_state[k] = max_avail  # กัน error เมื่อเปลี่ยนวันแล้วของว่างลดลง
-            default_val = min(current_equip_dict.get(item_name, 0), max_avail)
-            new_qty = st.number_input(f"{item_name} (ว่าง {max_avail})", 0, max_avail, default_val, key=k)
-            if new_qty > 0:
-                edited_equip_result[item_name] = new_qty
+    other_overlaps = df_book[(df_book.index != row_idx) & (df_book['Start_Time'] < new_end_dt) & (df_book['End_Time'] > new_start_dt)]
+    st.write("**อุปกรณ์** (คำนวณ Stock ตามช่วงเวลาใหม่)")
+    edited_equip_result = _equipment_picker(df_stock, other_overlaps, kp, current=parse_equip_str(row['Equipment']))
 
     if st.button("💾 บันทึกแก้ไข", type="primary", use_container_width=True, key=f"{kp}_save"):
         if new_start_dt >= new_end_dt:
@@ -417,23 +443,7 @@ def show_new_booking_dialog(day, df_book, df_stock, df_users, df_vehicles, df_mi
     busy_cars_set = set(overlap_now['Car'].astype(str).str.strip().unique())
 
     st.divider()
-    st.write("**เลือกอุปกรณ์**")
-    selected_equip = {}
-    if df_stock is not None and not df_stock.empty:
-        for _, srow in df_stock.iterrows():
-            item_name = srow['ItemName']
-            total = int(srow['TotalQty'])
-            used = sum(parse_equip_str(r['Equipment']).get(item_name, 0) for _, r in overlap_now.iterrows())
-            avail = max(0, total - used)
-            cc1, cc2 = st.columns([3, 1])
-            if avail == 0:
-                cc1.markdown(f"🔴 **{item_name}** (หมด)")
-            else:
-                cc1.markdown(f"{'🟢' if avail == total else '🟠'} {item_name} ({avail})")
-            qty = cc2.number_input("จำนวน", key=f"{kp}_q_{item_name}", min_value=0, max_value=avail,
-                                   value=0, label_visibility="collapsed", disabled=(avail == 0))
-            if qty > 0:
-                selected_equip[item_name] = qty
+    selected_equip = _equipment_picker(df_stock, overlap_now, kp)
 
     total_load = 0
     if df_stock is not None and not df_stock.empty:
